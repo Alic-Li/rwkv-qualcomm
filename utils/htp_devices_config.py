@@ -1,3 +1,4 @@
+import os
 import json
 
 htp_devices = {
@@ -81,6 +82,7 @@ def dump_htp_config(soc_name: str, graph_names: list, output_path: str):
         "graphs": [{
             "vtcm_mb": 0,
             "O": 3,
+            "dlbc": 1 if os.environ.get("RWKV_QNN_ENABLE_DLBC") == "1" else 0,
             "graph_names": graph_names,
         }],
         "devices": [{

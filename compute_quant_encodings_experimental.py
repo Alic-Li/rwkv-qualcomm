@@ -11,6 +11,8 @@ from typing import Any, Optional
 import numpy as np
 import random
 import copy
+import gc
+import tempfile
 from utils.model_utils import get_dummy_input_for_rwkv_causal_llm, get_dummy_state_kvcache, register_customop_symbols
 
 import argparse
@@ -132,7 +134,12 @@ model_args.heads_per_split = args_parser.heads_per_split
 
 model_args.MODEL_NAME = str(args_parser.model)
 
-model = RWKV_RNN(model_args)
+in_place = (
+    args_parser.blockwise_quant and not args_parser.no_cleanup
+    and not args_parser.use_w4_seq_mse and not args_parser.use_w4_omniquant
+    and not args_parser.use_w4_adascale and args_parser.reuse_encodings_folder is None
+)
+model = RWKV_RNN(model_args, mmap_weights=in_place)
 model_args = model.args
 has_deep_embedding = model_args.has_deepemb
 
@@ -235,10 +242,52 @@ class QuantizedL2Norm(QuantizationMixin, L2Norm):
 
 register_customop_symbols()
 
+def get_export_inputs(model, sequence_length):
+    suffix = '' if sequence_length == 1 else '_prefill'
+    state_indices = range(3 * model.layer_begin, 3 * model.layer_end)
+    inputs = get_dummy_input_for_rwkv_causal_llm(1, sequence_length, 'cpu', model.args)
+    export_args = {
+        'input_names': [f'in{suffix}'] + [f'state{i}_in' for i in state_indices],
+        'output_names': [f'out{suffix}'] + [f'state{i}_out' for i in state_indices],
+    }
+    return (inputs['in0'], inputs['state']), export_args
+
+def get_encoding_graph_metadata(model, sequence_length, staging_dir):
+    inputs, export_args = get_export_inputs(model, sequence_length)
+    input_count = len(export_args['input_names'])
+    export_args['export_params'] = False
+    onnx_path = os.path.join(staging_dir, 'metadata.onnx')
+    saver = onnx_utils.OnnxSaver
+    saver._export_model_to_onnx(model, inputs, onnx_path, False, export_args)
+    onnx_model = onnx.load(onnx_path, load_external_data=False)
+    graph = onnx_model.graph
+    # The legacy exporter represents omitted initializers as trailing graph inputs.
+    # Recreate their metadata so AIMET can identify parameters without their values.
+    for parameter in graph.input[input_count:]:
+        tensor_type = parameter.type.tensor_type
+        graph.initializer.add(
+            name=parameter.name, data_type=tensor_type.elem_type,
+            dims=[dim.dim_value for dim in tensor_type.shape.dim],
+        )
+    del graph.input[input_count:]
+    saver._fix_initializer_names_for_export_to_onnx_direct(onnx_model, model)
+    return saver.get_onnx_node_to_io_tensor_names_map(onnx_model)
+
+output_path = str(args_parser.output_folder or './tmp')
+filename = Path(model.args.MODEL_NAME).name
+prefill_filename = filename + '_prefill'
+
+if in_place:
+    os.makedirs(output_path, exist_ok=True)
+    print('Tracing Decode and Prefill encoding metadata before in-place calibration')
+    with tempfile.TemporaryDirectory(dir=output_path) as staging_dir, torch.random.fork_rng(devices=[]):
+        encoding_graphs = {
+            filename: get_encoding_graph_metadata(model, 1, staging_dir),
+            prefill_filename: get_encoding_graph_metadata(model, 128, staging_dir),
+        }
+
 dummy_input = get_dummy_input_for_rwkv_causal_llm(1, 1, device, model.args)
 dummy_input = (dummy_input['in0'], dummy_input['state'])
-
-in_place = False
 
 sim = QuantizationSimModel(model, dummy_input=dummy_input,
                         quant_scheme=QuantScheme.post_training_tf_enhanced if not args_parser.use_w4_omniquant else QuantScheme.training_range_learning_with_tf_init,
@@ -277,13 +326,21 @@ def set_lpbq_weight_quantizers_to_match_omniquant(
 
     set_linear_weight_quantizer_to_4bit(block.ffn.key)
     set_linear_weight_quantizer_to_4bit(block.ffn.value)
-    for head in block.att.heads:
+    if getattr(block.att, 'merged_proj', False):
         if not should_skip_att_projection('receptance'):
-            set_linear_weight_quantizer_to_4bit(head.receptance)
+            set_linear_weight_quantizer_to_4bit(block.att.receptance)
         if not should_skip_att_projection('key'):
-            set_linear_weight_quantizer_to_4bit(head.key)
+            set_linear_weight_quantizer_to_4bit(block.att.key)
         if block.att.layer_id != 0 and not should_skip_att_projection('value'):
-            set_linear_weight_quantizer_to_4bit(head.value)
+            set_linear_weight_quantizer_to_4bit(block.att.value)
+    else:
+        for head in block.att.heads:
+            if not should_skip_att_projection('receptance'):
+                set_linear_weight_quantizer_to_4bit(head.receptance)
+            if not should_skip_att_projection('key'):
+                set_linear_weight_quantizer_to_4bit(head.key)
+            if block.att.layer_id != 0 and not should_skip_att_projection('value'):
+                set_linear_weight_quantizer_to_4bit(head.value)
     if 'att_output' in extra_modules and (not att_output_layers or block.att.layer_id in att_output_layers):
         set_linear_weight_quantizer_to_4bit(block.att.output)
     if 'lora' in extra_modules:
@@ -428,21 +485,28 @@ def export_onnx_model_and_encodings_light(sim, path, filename_prefix, original_m
     if not filename_prefix_encodings:
         filename_prefix_encodings = filename_prefix
     onnx_path = os.path.join(path, filename_prefix + ".onnx")
-    if export_model:
-        onnx_utils.OnnxSaver.create_onnx_model_with_pytorch_layer_names(
-            onnx_path,
-            original_model,
-            dummy_input,
-            is_conditional,
-            module_marker_map,
-            onnx_export_args,
-        )
-
-    assert os.path.exists(onnx_path), (
-        "The onnx model does not exist in the location specified. Please re-run export "
-        "with export_model flag as True or check path/file_name"
-    )
-    onnx_model = onnx.load(onnx_path, load_external_data=False)
+    saver = onnx_utils.OnnxSaver
+    if export_model and not args_parser.no_cleanup and onnx_utils.EXPORT_TO_ONNX_DIRECT:
+        # AIMET's direct saver reloads and rewrites every external weight to rename
+        # initializers. Encodings only need those names and the graph topology.
+        with tempfile.TemporaryDirectory(dir=path) as staging_dir:
+            staging_onnx = os.path.join(staging_dir, os.path.basename(onnx_path))
+            saver._export_model_to_onnx(
+                original_model, dummy_input, staging_onnx, is_conditional, onnx_export_args,
+            )
+            onnx_model = onnx.load(staging_onnx, load_external_data=False)
+            saver._fix_initializer_names_for_export_to_onnx_direct(onnx_model, original_model)
+    else:
+        if export_model:
+            saver.create_onnx_model_with_pytorch_layer_names(
+                onnx_path,
+                original_model,
+                dummy_input,
+                is_conditional,
+                module_marker_map,
+                onnx_export_args,
+            )
+        onnx_model = onnx.load(onnx_path, load_external_data=False)
     onnx_node_to_io_tensor_map, valid_param_set = (
         onnx_utils.OnnxSaver.get_onnx_node_to_io_tensor_names_map(onnx_model)
     )
@@ -595,12 +659,12 @@ if args_parser.binidx_dataset is not None:
     dataloader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=True, collate_fn=collate_fn)
 else:
     dataset_args = types.SimpleNamespace()
-    dataset_args.calib_dataset_name = "wikitext"
+    dataset_args.calib_dataset_name = "Salesforce/wikitext"
     dataset_args.calib_dataset_config_name = "wikitext-2-raw-v1"
     dataset_args.dataset_cache_dir = "./dataset_cache"
     dataset_args.calib_dataset_split = None
     dataset_args.calib_dataset_preprocessor = "gpt2"
-    dataset_args.eval_dataset_name = "wikitext"
+    dataset_args.eval_dataset_name = "Salesforce/wikitext"
     dataset_args.eval_dataset_config_name = "wikitext-103-raw-v1"
     dataset_args.eval_dataset_split = "test"
     dataset_args.eval_dataset_preprocessor = "gptq"
@@ -612,6 +676,8 @@ else:
     dataset_builder = DatasetBuilder(dataset_args)
     dataset_builder.make_dataset(tokenizer=tokenizer, args=dataset_args, column_name="text", shuffle=True)
     dataloader = dataset_builder.train_dataloader
+    del dataset_builder
+    gc.collect()
 
 def pass_calibration_data(model: torch.nn.Module, forward_pass_args: Optional[Any]=None):
     model.eval()
@@ -700,7 +766,11 @@ if os.getenv('RWKV_PRINT_QSIM_ATT'):
     print(sim.model.blocks[0].att)
 
 if not in_place:
-    model = model.to('cpu').float()
+    if args_parser.use_w4_seq_mse:
+        model = model.to('cpu').float()
+    else:
+        model = model.to('cpu').bfloat16()
+gc.collect()
 torch.cuda.empty_cache()
 
 if torch.cuda.is_available() and not args_parser.use_cpu:
@@ -711,6 +781,8 @@ if torch.cuda.is_available() and not args_parser.use_cpu:
     sim.model.device = device
     sim.model.args.fp16 = False
     sim.model.args.bf16 = True
+    gc.collect()
+    torch.cuda.empty_cache()
 
 sim.compute_encodings(pass_calibration_data_calib, forward_pass_callback_args=dataloader)
 
@@ -726,36 +798,21 @@ if not args_parser.blockwise_quant:
     # too slow to save encodings for blockwise quant
     sim.save_encodings_to_json(output_path, 'quant_encodings_checkpoint_calib')
 
-sim.model.to('cpu')
-for module in sim.model.modules():
-    module.to('cpu')
-
-for q in sim.qmodules():
-    for _, item in q.param_quantizers.items():
-        if item is not None:
-            item.min.to('cpu')
-            item.max.to('cpu')
-
-sim.model.float()
-model.args.fp16 = False
-model.args.bf16 = False
+if in_place:
+    # AIMET export reads encodings from quantizers using the graph metadata.
+    # Leave the model weights on their calibration device and in their current dtype.
+    for q in sim.qmodules():
+        q.input_quantizers.to(device='cpu', dtype=torch.float32)
+        q.output_quantizers.to(device='cpu', dtype=torch.float32)
+        q.param_quantizers.to(device='cpu', dtype=torch.float32)
+else:
+    sim.model.to(device='cpu', dtype=torch.float32)
+    model.float()
+    model.args.fp16 = False
+    model.args.bf16 = False
 sim.model.eval()
-
-input_names = ['in'] + [f'state{j}_in' for j in range(3*model.layer_begin, 3*model.layer_end)]
-output_names = ['out'] + [f'state{j}_out' for j in range(3*model.layer_begin, 3*model.layer_end)]
-
-input_names_prefill = ['in_prefill'] + [f'state{j}_in' for j in range(3*model.layer_begin, 3*model.layer_end)]
-output_names_prefill = ['out_prefill'] + [f'state{j}_out' for j in range(3*model.layer_begin, 3*model.layer_end)]
-
-dummy_input = get_dummy_input_for_rwkv_causal_llm(1, 1, "cpu", model.args)
-dummy_input = (dummy_input['in0'], dummy_input['state'])
-
-dummy_input_prefill = get_dummy_input_for_rwkv_causal_llm(1, 128, "cpu", model.args)
-dummy_input_prefill = (dummy_input_prefill['in0'], dummy_input_prefill['state'])
-
-filename = model.args.MODEL_NAME.split('/')[-1].replace('.pth', '')
-prefill_filename = filename + '_prefill'
-output_path = './tmp' if args_parser.output_folder is None else str(args_parser.output_folder)
+gc.collect()
+torch.cuda.empty_cache()
 
 if args_parser.blockwise_quant and args_parser.reuse_encodings_folder is not None:
     quantsim.encoding_version = '1.0.0'
@@ -769,75 +826,90 @@ if args_parser.blockwise_quant and args_parser.reuse_encodings_folder is not Non
     )
     raise SystemExit(0)
 
-# if not args_parser.use_old_format:
 if args_parser.blockwise_quant:
     # for exporting Qualcomm's LPBQ parameters
     quantsim.encoding_version = '1.0.0'
     aimet_base_quantsim.SKIP_TORCH_ENCODINGS_EXPORT = True
 
+if in_place:
+    for graph_name, (tensor_map, param_names) in encoding_graphs.items():
+        print(f'Exporting encodings for {graph_name}')
+        sim.__class__._export_encodings_to_files(
+            sim.model, output_path, graph_name, tensor_map, param_names,
+            sim._excluded_layer_names, False, quantizer_args=sim.quant_args,
+        )
+        gc.collect()
+else:
+    if args_parser.blockwise_quant:
+        export_fn = export_onnx_model_and_encodings_light
+    else:
+        export_fn = lambda sim, *args, **kwargs: sim.export_onnx_model_and_encodings(*args, **kwargs)
+    for graph_name, sequence_length in ((filename, 1), (prefill_filename, 128)):
+        inputs, export_args = get_export_inputs(model, sequence_length)
+        export_fn(sim, output_path, graph_name, model, sim.model, inputs, export_args, False,
+                  sim._module_marker_map, sim._is_conditional, sim._excluded_layer_names,
+                  quantizer_args=sim.quant_args, export_model=True, filename_prefix_encodings=graph_name)
+        gc.collect()
+
+del model, sim
+gc.collect()
 torch.cuda.empty_cache()
 
-# print(sim.model.device)
-os.path.exists(output_path) or os.makedirs(output_path)
-# sim.export(path=output_path, filename_prefix=filename, dummy_input=dummy_input, onnx_export_args={'input_names': input_names, 'output_names': output_names})
-# sim.export(path=output_path, filename_prefix=prefill_filename, dummy_input=dummy_input_prefill, onnx_export_args={'input_names': input_names_prefill, 'output_names': output_names_prefill})
+def stage_encodings(path, encodings):
+    with path.with_suffix('.encodings.tmp').open('w') as file:
+        if args_parser.blockwise_quant:
+            write_json_value(file, encodings)
+        else:
+            json.dump(encodings, file, indent=4)
 
-if args_parser.blockwise_quant:
-    export_fn = export_onnx_model_and_encodings_light
-else:
-    export_fn = lambda sim, *args, **kwargs: sim.export_onnx_model_and_encodings(*args, **kwargs)
-export_fn(sim, output_path, filename, model, sim.model,
-          dummy_input, {'input_names': input_names, 'output_names': output_names}, False,
-          sim._module_marker_map, sim._is_conditional,
-          sim._excluded_layer_names, quantizer_args=sim.quant_args,
-          export_model=True,
-          filename_prefix_encodings=filename)
-export_fn(sim, output_path, prefill_filename, model, sim.model,
-          dummy_input_prefill, {'input_names': input_names_prefill, 'output_names': output_names_prefill}, False,
-          sim._module_marker_map, sim._is_conditional,
-          sim._excluded_layer_names, quantizer_args=sim.quant_args,
-          export_model=True,
-          filename_prefix_encodings=prefill_filename)
 
-# set corresponding state_in/out to the same parameters if quantized
-with open(output_path + '/' + filename + '.encodings', 'r') as f:
-    encodings = json.load(f)
+print('Aligning recurrent state encodings')
+decode_path = Path(output_path) / f'{filename}.encodings'
+prefill_path = Path(output_path) / f'{prefill_filename}.encodings'
+with decode_path.open() as file:
+    encodings = json.load(file)
 
-with open(output_path + '/' + prefill_filename + '.encodings', 'r') as f:
-    encodings_prefill = json.load(f)
+decode_activations = {entry['name']: entry for entry in encodings['activation_encodings']}
+prefill_state_encodings = {}
+prefill_shift_encodings = {}
+for name, entry in decode_activations.items():
+    if not name.startswith('state') or not name.endswith('_out'):
+        continue
+    index = int(name.removeprefix('state').removesuffix('_out'))
+    state_kind = index % 3
+    if state_kind == 1:
+        continue
+    shift = 'att' if state_kind == 0 else 'ffn'
+    scale_offset = {key: entry[key] for key in ('scale', 'offset')}
+    prefill_shift_encodings[f'/blocks.{index // 3}/{shift}/concat_shift/Concat_output_0'] = scale_offset
+    prefill_state_encodings[name] = entry
+    input_name = f'state{index}_in'
+    if input_name in decode_activations:
+        decode_activations[input_name].update(scale_offset)
+        prefill_state_encodings[input_name] = decode_activations[input_name]
 
-for entry in encodings['activation_encodings']:
-    if 'state' in entry['name'] and 'out' in entry['name']:
-        idx = int(entry['name'].split('_')[0].replace('state', ''))
-        if idx % 3 == 0:
-            for n in encodings_prefill['activation_encodings']:
-                if n['name'] == f'/blocks/blocks.{idx//3}/att/concat_shift/Concat_output_0':
-                    n['offset'] = entry['offset']
-                    n['scale'] = entry['scale']
-        if idx % 3 == 2:
-            for n in encodings_prefill['activation_encodings']:
-                if n['name'] == f'/blocks/blocks.{idx//3}/ffn/concat_shift/Concat_output_0':
-                    n['offset'] = entry['offset']
-                    n['scale'] = entry['scale']
-        if idx % 3 != 1:
-            encodings_prefill['activation_encodings'].append(entry)
-            for n in encodings['activation_encodings']:
-                if n['name'] == entry['name'].replace('out', 'in'):
-                    n['offset'] = entry['offset']
-                    n['scale'] = entry['scale']
-                    encodings_prefill['activation_encodings'].append(n)
-for entry in encodings['param_encodings']:
-    if 'embedding.weight' in entry['name']:
-        tmp = copy.deepcopy(entry)
-        tmp['name'] = '/pre_ln/LayerNormalization_output_0'
-        encodings['activation_encodings'].append(tmp)
-        encodings_prefill['activation_encodings'].append(tmp)
+embedding_encoding = next((entry for entry in encodings['param_encodings'] if entry['name'] == 'embedding.weight'), None)
+if embedding_encoding is not None:
+    embedding_encoding = {**embedding_encoding, 'name': '/pre_ln/LayerNormalization_output_0'}
+    encodings['activation_encodings'].append(embedding_encoding)
+    prefill_state_encodings[embedding_encoding['name']] = embedding_encoding
 
-with open(output_path + '/' + filename + '.encodings', 'w') as f:
-    json.dump(encodings, f, indent=4)
+stage_encodings(decode_path, encodings)
+del encodings
+gc.collect()
 
-with open(output_path + '/' + prefill_filename + '.encodings', 'w') as f:
-    json.dump(encodings_prefill, f, indent=4)
+with prefill_path.open() as file:
+    encodings = json.load(file)
+prefill_activations = {entry['name']: entry for entry in encodings['activation_encodings']}
+for name, entry in prefill_activations.items():
+    shift_name = name.replace('/blocks/blocks.', '/blocks.')
+    if shift_name in prefill_shift_encodings:
+        entry.update(prefill_shift_encodings[shift_name])
+prefill_activations.update(prefill_state_encodings)
+encodings['activation_encodings'] = list(prefill_activations.values())
+stage_encodings(prefill_path, encodings)
+for path in (decode_path, prefill_path):
+    os.replace(path.with_suffix('.encodings.tmp'), path)
 
 if not args_parser.no_cleanup:
     # Delete all files in output_path except .encodings and .json files

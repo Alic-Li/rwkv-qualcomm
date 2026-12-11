@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -163,7 +164,7 @@ class Wkv7(nn.Module):
         return x, state2_out
 
 class Rwkv7SelfAttentionHeadSplit(nn.Module):
-    def __init__(self, state_dict, num_heads, head_size, heads_per_split, layer_id, split_id, custom_wkv=False):
+    def __init__(self, state_dict, num_heads, head_size, heads_per_split, layer_id, split_id, custom_wkv=False, merged_proj=False):
         super().__init__()
         hidden_size = num_heads * head_size
         self.num_heads = num_heads
@@ -171,38 +172,41 @@ class Rwkv7SelfAttentionHeadSplit(nn.Module):
         self.heads_per_split = heads_per_split
         self.custom_wkv = custom_wkv
         self.layer_id = layer_id
+        self.merged_proj = merged_proj
 
         prefix = f'blocks.{layer_id}.att.'
 
         self.D_DECAY_LORA = state_dict[prefix + 'w1'].shape[-1]
         self.D_AAA_LORA = state_dict[prefix + 'a1'].shape[-1]
         self.D_GATE_LORA = state_dict[prefix + 'g1'].shape[-1]
-
         if layer_id != 0:
             self.D_MV_LORA = state_dict[prefix + 'v1'].shape[-1]
-            self.value = nn.Conv2d(hidden_size, head_size * heads_per_split, kernel_size=1, bias=False)
-            self.value.weight = nn.Parameter(state_dict[prefix + 'value.weight'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split, hidden_size)[split_id].reshape(self.head_size * heads_per_split, hidden_size, 1, 1))
 
-        self.receptance = nn.Conv2d(hidden_size, head_size * heads_per_split, kernel_size=1, bias=False)
-        self.receptance.weight = nn.Parameter(state_dict[prefix + 'receptance.weight'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split, hidden_size)[split_id].reshape(self.head_size * heads_per_split, hidden_size, 1, 1))
-        self.key = nn.Conv2d(hidden_size, head_size * heads_per_split, kernel_size=1, bias=False)
-        self.key.weight = nn.Parameter(state_dict[prefix + 'key.weight'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split, hidden_size)[split_id].reshape(self.head_size * heads_per_split, hidden_size, 1, 1))
+        if not self.merged_proj:
+            if layer_id != 0:
+                self.value = nn.Conv2d(hidden_size, head_size * heads_per_split, kernel_size=1, bias=False)
+                self.value.weight = nn.Parameter(state_dict[prefix + 'value.weight'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split, hidden_size)[split_id].reshape(self.head_size * heads_per_split, hidden_size, 1, 1))
 
-        self.matmul_time_decay_w2 = nn.Conv2d(self.D_DECAY_LORA, head_size * heads_per_split, kernel_size=1)
-        self.matmul_time_decay_w2.weight = nn.Parameter(state_dict[prefix + 'w2'].t().view(self.num_heads // heads_per_split, self.head_size * heads_per_split, self.D_DECAY_LORA)[split_id].reshape(self.head_size * heads_per_split, self.D_DECAY_LORA, 1, 1))
-        self.matmul_time_decay_w2.bias = nn.Parameter(state_dict[prefix + 'w0'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split)[split_id].reshape(-1))
+            self.receptance = nn.Conv2d(hidden_size, head_size * heads_per_split, kernel_size=1, bias=False)
+            self.receptance.weight = nn.Parameter(state_dict[prefix + 'receptance.weight'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split, hidden_size)[split_id].reshape(self.head_size * heads_per_split, hidden_size, 1, 1))
+            self.key = nn.Conv2d(hidden_size, head_size * heads_per_split, kernel_size=1, bias=False)
+            self.key.weight = nn.Parameter(state_dict[prefix + 'key.weight'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split, hidden_size)[split_id].reshape(self.head_size * heads_per_split, hidden_size, 1, 1))
 
-        self.matmul_a2 = nn.Conv2d(self.D_AAA_LORA, head_size * heads_per_split, kernel_size=1)
-        self.matmul_a2.weight = nn.Parameter(state_dict[prefix + 'a2'].t().view(self.num_heads // heads_per_split, self.head_size * heads_per_split, self.D_AAA_LORA)[split_id].reshape(self.head_size * heads_per_split, self.D_AAA_LORA, 1, 1))
-        self.matmul_a2.bias = nn.Parameter(state_dict[prefix + 'a0'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split)[split_id].reshape(-1))
+            self.matmul_time_decay_w2 = nn.Conv2d(self.D_DECAY_LORA, head_size * heads_per_split, kernel_size=1)
+            self.matmul_time_decay_w2.weight = nn.Parameter(state_dict[prefix + 'w2'].t().view(self.num_heads // heads_per_split, self.head_size * heads_per_split, self.D_DECAY_LORA)[split_id].reshape(self.head_size * heads_per_split, self.D_DECAY_LORA, 1, 1))
+            self.matmul_time_decay_w2.bias = nn.Parameter(state_dict[prefix + 'w0'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split)[split_id].reshape(-1))
 
-        if layer_id != 0:
-            self.matmul_v2 = nn.Conv2d(self.D_MV_LORA, head_size * heads_per_split, kernel_size=1)
-            self.matmul_v2.weight = nn.Parameter(state_dict[prefix + 'v2'].t().view(self.num_heads // heads_per_split, self.head_size * heads_per_split, self.D_MV_LORA)[split_id].reshape(self.head_size * heads_per_split, self.D_MV_LORA, 1, 1))
-            self.matmul_v2.bias = nn.Parameter(state_dict[prefix + 'v0'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split)[split_id].reshape(-1))
+            self.matmul_a2 = nn.Conv2d(self.D_AAA_LORA, head_size * heads_per_split, kernel_size=1)
+            self.matmul_a2.weight = nn.Parameter(state_dict[prefix + 'a2'].t().view(self.num_heads // heads_per_split, self.head_size * heads_per_split, self.D_AAA_LORA)[split_id].reshape(self.head_size * heads_per_split, self.D_AAA_LORA, 1, 1))
+            self.matmul_a2.bias = nn.Parameter(state_dict[prefix + 'a0'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split)[split_id].reshape(-1))
 
-        self.matmul_g2 = nn.Conv2d(self.D_GATE_LORA, head_size * heads_per_split, kernel_size=1, bias=False)
-        self.matmul_g2.weight = nn.Parameter(state_dict[prefix + 'g2'].t().view(self.num_heads // heads_per_split, self.head_size * heads_per_split, self.D_GATE_LORA)[split_id].reshape(self.head_size * heads_per_split, self.D_GATE_LORA, 1, 1))
+            if layer_id != 0:
+                self.matmul_v2 = nn.Conv2d(self.D_MV_LORA, head_size * heads_per_split, kernel_size=1)
+                self.matmul_v2.weight = nn.Parameter(state_dict[prefix + 'v2'].t().view(self.num_heads // heads_per_split, self.head_size * heads_per_split, self.D_MV_LORA)[split_id].reshape(self.head_size * heads_per_split, self.D_MV_LORA, 1, 1))
+                self.matmul_v2.bias = nn.Parameter(state_dict[prefix + 'v0'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split)[split_id].reshape(-1))
+
+            self.matmul_g2 = nn.Conv2d(self.D_GATE_LORA, head_size * heads_per_split, kernel_size=1, bias=False)
+            self.matmul_g2.weight = nn.Parameter(state_dict[prefix + 'g2'].t().view(self.num_heads // heads_per_split, self.head_size * heads_per_split, self.D_GATE_LORA)[split_id].reshape(self.head_size * heads_per_split, self.D_GATE_LORA, 1, 1))
 
         self.k_k = nn.Parameter(state_dict[prefix + 'k_k'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split)[split_id].view(heads_per_split, 1, self.head_size))
         self.k_a = nn.Parameter(state_dict[prefix + 'k_a'].view(self.num_heads // heads_per_split, self.head_size * heads_per_split)[split_id].view(heads_per_split, 1, self.head_size))
@@ -269,40 +273,51 @@ class Rwkv7SelfAttentionHeadSplit(nn.Module):
         self.post_permute_v1 = Permute()
 
     def forward(self, batch_size, seq_length, xr, xw, xk, xv, xv_lora, xa, xg, state2, v_first):
-        receptance = self.receptance(xr)
-        key = self.key(xk)
-        gate = self.matmul_g2(xg)
-        a = self.sigmoid_a(self.matmul_a2(xa))
-        time_decay = self.matmul_time_decay_w2(xw)
-
-        receptance = self.post_permute_r(receptance, [0, 3, 2, 1])
-        key = self.post_permute_k(key, [0, 3, 2, 1])
-        gate = self.post_permute_g(gate, [0, 3, 2, 1])
-        a = self.post_permute_a(a, [0, 3, 2, 1])
-        time_decay = self.post_permute_w(time_decay, [0, 3, 2, 1])
-
-        receptance = self.post_reshape_r(receptance, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
-        key = self.post_reshape_k(key, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
-        gate = self.post_reshape_g(gate, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
-        a = self.post_reshape_a(a, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
-
-        time_decay = self.post_reshape_w(time_decay, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
-        time_decay = self.exp_w(self.scale_w(self.sigmoid_w(time_decay), self.scale_w_param))
-
-        kk = self.mix_kk(key, self.k_k)
-        kk = self.l2norm(kk)
-        key = self.mix_ka_mul_key(key, self.mix_ka_add(self.ones_0, self.mix_ka_mul_a(self.mix_ka_sub(a, self.ones_1), self.k_a)))
-
-        if self.layer_id == 0:
-            value = v_first
+        if self.merged_proj:
+            receptance, time_decay, key, value_raw, tmp_v, a, gate = xr, xw, xk, xv, xv_lora, xa, xg
+            time_decay = self.exp_w(self.scale_w(self.sigmoid_w(time_decay), self.scale_w_param))
+            kk = self.mix_kk(key, self.k_k)
+            kk = self.l2norm(kk)
+            key = self.mix_ka_mul_key(key, self.mix_ka_add(self.ones_0, self.mix_ka_mul_a(self.mix_ka_sub(a, self.ones_1), self.k_a)))
+            if self.layer_id == 0:
+                value = v_first
+            else:
+                value = self.add_value_residual(value_raw, self.mul_value(self.sub_value(v_first, value_raw), tmp_v))
         else:
-            value = self.value(xv)
-            value = self.post_permute_v(value, [0, 3, 2, 1])
-            value = self.post_reshape_v(value, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
-            tmp = self.sigmoid_v(self.matmul_v2(xv_lora))
-            tmp = self.post_permute_v1(tmp, [0, 3, 2, 1])
-            tmp = self.post_reshape_v1(tmp, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
-            value = self.add_value_residual(value, self.mul_value(self.sub_value(v_first, value), tmp))
+            receptance = self.receptance(xr)
+            key = self.key(xk)
+            gate = self.matmul_g2(xg)
+            a = self.sigmoid_a(self.matmul_a2(xa))
+            time_decay = self.matmul_time_decay_w2(xw)
+
+            receptance = self.post_permute_r(receptance, [0, 3, 2, 1])
+            key = self.post_permute_k(key, [0, 3, 2, 1])
+            gate = self.post_permute_g(gate, [0, 3, 2, 1])
+            a = self.post_permute_a(a, [0, 3, 2, 1])
+            time_decay = self.post_permute_w(time_decay, [0, 3, 2, 1])
+
+            receptance = self.post_reshape_r(receptance, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
+            key = self.post_reshape_k(key, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
+            gate = self.post_reshape_g(gate, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
+            a = self.post_reshape_a(a, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
+
+            time_decay = self.post_reshape_w(time_decay, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
+            time_decay = self.exp_w(self.scale_w(self.sigmoid_w(time_decay), self.scale_w_param))
+
+            kk = self.mix_kk(key, self.k_k)
+            kk = self.l2norm(kk)
+            key = self.mix_ka_mul_key(key, self.mix_ka_add(self.ones_0, self.mix_ka_mul_a(self.mix_ka_sub(a, self.ones_1), self.k_a)))
+
+            if self.layer_id == 0:
+                value = v_first
+            else:
+                value = self.value(xv)
+                value = self.post_permute_v(value, [0, 3, 2, 1])
+                value = self.post_reshape_v(value, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
+                tmp = self.sigmoid_v(self.matmul_v2(xv_lora))
+                tmp = self.post_permute_v1(tmp, [0, 3, 2, 1])
+                tmp = self.post_reshape_v1(tmp, [batch_size * seq_length, self.heads_per_split, 1, self.head_size])
+                value = self.add_value_residual(value, self.mul_value(self.sub_value(v_first, value), tmp))
 
         b = self.get_b(kk, a)
         a = self.get_a(kk)
@@ -342,7 +357,40 @@ class Rwkv7SelfAttention(nn.Module):
         self.x_a = nn.Parameter(state_dict[prefix + 'x_a'])
         self.x_g = nn.Parameter(state_dict[prefix + 'x_g'])
 
-        self.heads = nn.ModuleList([Rwkv7SelfAttentionHeadSplit(state_dict, self.num_heads, head_size, self.heads_per_split, layer_id, i, custom_wkv) for i in range(self.num_heads // self.heads_per_split)])
+        self.merged_proj = os.environ.get("RWKV_QNN_MERGED_PROJ") == "1"
+        self.heads = nn.ModuleList([Rwkv7SelfAttentionHeadSplit(state_dict, self.num_heads, head_size, self.heads_per_split, layer_id, i, custom_wkv, merged_proj=self.merged_proj) for i in range(self.num_heads // self.heads_per_split)])
+        if self.merged_proj:
+            self.receptance = nn.Conv2d(hidden_size, hidden_size, kernel_size=1, bias=False)
+            self.receptance.weight = nn.Parameter(state_dict[prefix + 'receptance.weight'].view(hidden_size, hidden_size, 1, 1))
+            self.key = nn.Conv2d(hidden_size, hidden_size, kernel_size=1, bias=False)
+            self.key.weight = nn.Parameter(state_dict[prefix + 'key.weight'].view(hidden_size, hidden_size, 1, 1))
+            if layer_id != 0:
+                self.value = nn.Conv2d(hidden_size, hidden_size, kernel_size=1, bias=False)
+                self.value.weight = nn.Parameter(state_dict[prefix + 'value.weight'].view(hidden_size, hidden_size, 1, 1))
+                self.matmul_v2 = nn.Conv2d(state_dict[prefix + 'v1'].shape[-1], hidden_size, kernel_size=1)
+                self.matmul_v2.weight = nn.Parameter(state_dict[prefix + 'v2'].t().reshape(hidden_size, state_dict[prefix + 'v1'].shape[-1], 1, 1))
+                self.matmul_v2.bias = nn.Parameter(state_dict[prefix + 'v0'].reshape(-1))
+                self.sigmoid_v_m = nn.Sigmoid()
+                self.post_permute_v_m = Permute()
+                self.post_reshape_v_m = Reshape()
+                self.post_permute_v2_m = Permute()
+                self.post_reshape_v2_m = Reshape()
+                self.split_v_m = Split()
+                self.split_v2_m = Split()
+            self.matmul_time_decay_w2 = nn.Conv2d(self.D_DECAY_LORA, hidden_size, kernel_size=1)
+            self.matmul_time_decay_w2.weight = nn.Parameter(state_dict[prefix + 'w2'].t().reshape(hidden_size, self.D_DECAY_LORA, 1, 1))
+            self.matmul_time_decay_w2.bias = nn.Parameter(state_dict[prefix + 'w0'].reshape(-1))
+            self.matmul_a2 = nn.Conv2d(self.D_AAA_LORA, hidden_size, kernel_size=1)
+            self.matmul_a2.weight = nn.Parameter(state_dict[prefix + 'a2'].t().reshape(hidden_size, self.D_AAA_LORA, 1, 1))
+            self.matmul_a2.bias = nn.Parameter(state_dict[prefix + 'a0'].reshape(-1))
+            self.matmul_g2 = nn.Conv2d(self.D_GATE_LORA, hidden_size, kernel_size=1, bias=False)
+            self.matmul_g2.weight = nn.Parameter(state_dict[prefix + 'g2'].t().reshape(hidden_size, self.D_GATE_LORA, 1, 1))
+            self.sigmoid_a_m = nn.Sigmoid()
+            self.post_permute_r_m = Permute(); self.post_reshape_r_m = Reshape(); self.split_r_m = Split()
+            self.post_permute_k_m = Permute(); self.post_reshape_k_m = Reshape(); self.split_k_m = Split()
+            self.post_permute_w_m = Permute(); self.post_reshape_w_m = Reshape(); self.split_w_m = Split()
+            self.post_permute_a_m = Permute(); self.post_reshape_a_m = Reshape(); self.split_a_m = Split()
+            self.post_permute_g_m = Permute(); self.post_reshape_g_m = Reshape(); self.split_g_m = Split()
 
         self.matmul_time_decay_w1 = nn.Conv2d(hidden_size, self.D_DECAY_LORA, kernel_size=1, bias=False)
         self.matmul_time_decay_w1.weight = nn.Parameter(state_dict[prefix + 'w1'].t().view(self.D_DECAY_LORA, hidden_size, 1, 1))
@@ -474,8 +522,30 @@ class Rwkv7SelfAttention(nn.Module):
         x_out_list = [None] * (self.num_heads // self.heads_per_split)
 
         state2_list = self.split_state(state2, self.heads_per_split, dim=1)
-        for i in range(self.num_heads // self.heads_per_split):
-            x_out_list[i], state2_out_list[i] = self.heads[i](batch_size, seq_length, xr, xw, xk, xv, xv_lora, xa, xg, state2_list[i], v_first_list[i])
+        if self.merged_proj:
+            r_all = self.post_reshape_r_m(self.post_permute_r_m(self.receptance(xr), [0, 3, 2, 1]), [batch_size * seq_length, self.num_heads, 1, self.head_size])
+            k_all = self.post_reshape_k_m(self.post_permute_k_m(self.key(xk), [0, 3, 2, 1]), [batch_size * seq_length, self.num_heads, 1, self.head_size])
+            w_all = self.post_reshape_w_m(self.post_permute_w_m(self.matmul_time_decay_w2(xw), [0, 3, 2, 1]), [batch_size * seq_length, self.num_heads, 1, self.head_size])
+            a_all = self.post_reshape_a_m(self.post_permute_a_m(self.sigmoid_a_m(self.matmul_a2(xa)), [0, 3, 2, 1]), [batch_size * seq_length, self.num_heads, 1, self.head_size])
+            g_all = self.post_reshape_g_m(self.post_permute_g_m(self.matmul_g2(xg), [0, 3, 2, 1]), [batch_size * seq_length, self.num_heads, 1, self.head_size])
+            r_list = self.split_r_m(r_all, self.heads_per_split, dim=1)
+            k_list = self.split_k_m(k_all, self.heads_per_split, dim=1)
+            w_list = self.split_w_m(w_all, self.heads_per_split, dim=1)
+            a_list = self.split_a_m(a_all, self.heads_per_split, dim=1)
+            g_list = self.split_g_m(g_all, self.heads_per_split, dim=1)
+            if self.layer_id != 0:
+                v_all = self.post_reshape_v_m(self.post_permute_v_m(self.value(xv), [0, 3, 2, 1]), [batch_size * seq_length, self.num_heads, 1, self.head_size])
+                v2_all = self.post_reshape_v2_m(self.post_permute_v2_m(self.sigmoid_v_m(self.matmul_v2(xv_lora)), [0, 3, 2, 1]), [batch_size * seq_length, self.num_heads, 1, self.head_size])
+                v_raw_list = self.split_v_m(v_all, self.heads_per_split, dim=1)
+                v2_list = self.split_v2_m(v2_all, self.heads_per_split, dim=1)
+            else:
+                v_raw_list = [None] * (self.num_heads // self.heads_per_split)
+                v2_list = [None] * (self.num_heads // self.heads_per_split)
+            for i in range(self.num_heads // self.heads_per_split):
+                x_out_list[i], state2_out_list[i] = self.heads[i](batch_size, seq_length, r_list[i], w_list[i], k_list[i], v_raw_list[i], v2_list[i], a_list[i], g_list[i], state2_list[i], v_first_list[i])
+        else:
+            for i in range(self.num_heads // self.heads_per_split):
+                x_out_list[i], state2_out_list[i] = self.heads[i](batch_size, seq_length, xr, xw, xk, xv, xv_lora, xa, xg, state2_list[i], v_first_list[i])
 
         x = self.concat_x(*x_out_list)
         state2_out = self.concat_state(*state2_out_list)

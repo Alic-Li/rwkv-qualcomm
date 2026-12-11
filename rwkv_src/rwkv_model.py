@@ -9,6 +9,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 from typing import List,Set,Dict
 import os
+import zipfile
 from tqdm import tqdm
 import torch.utils.cpp_extension
 from rwkv_src.rwkv_v6_modules import Rwkv6SelfAttention, Rwkv6FeedForward
@@ -105,14 +106,18 @@ class RWKV_Block(nn.Module):
             return x, state
 
 class RWKV_RNN(torch.nn.Module):
-    def __init__(self, args, chunks=1, chunk_idx=0):
+    def __init__(self, args, chunks=1, chunk_idx=0, mmap_weights=False):
         super().__init__()
         self.args = args
         self.eval() # set torch to inference mode
 
         if '.pth' in args.MODEL_NAME:
             args.MODEL_NAME = args.MODEL_NAME.replace('.pth', '')
-        w = torch.load(args.MODEL_NAME + '.pth', map_location='cpu', weights_only=True)
+        weight_path = args.MODEL_NAME + '.pth'
+        if mmap_weights and zipfile.is_zipfile(weight_path):
+            w = torch.load(weight_path, map_location='cpu', weights_only=True, mmap=True)
+        else:
+            w = torch.load(weight_path, map_location='cpu', weights_only=True)
         self.args.n_embd = w['emb.weight'].shape[1]
         self.args.vocab_size = w['emb.weight'].shape[0]
         self.args.n_att = w['blocks.0.att.key.weight'].shape[0]
@@ -153,6 +158,18 @@ class RWKV_RNN(torch.nn.Module):
         self.device = torch.device('cuda') if self.args.USE_CUDA and torch.cuda.is_available() else torch.device('cpu')
         self.gpu = True if self.device is not torch.device('cpu') else False
 
+        standalone_head = self.args.standalone_lmhead and chunk_idx == chunks - 1
+        selective_weights = mmap_weights and chunks > 1 and not self.args.has_deepemb
+        use_embedding_weights = not standalone_head and (not selective_weights or chunk_idx == 0)
+        if selective_weights:
+            prefixes = tuple(f'blocks.{i}.' for i in range(self.layer_begin, self.layer_end))
+            shared_keys = set()
+            if use_embedding_weights:
+                shared_keys.update(('emb.weight', 'blocks.0.ln0.weight', 'blocks.0.ln0.bias'))
+            if chunk_idx == chunks - 1:
+                prefixes += ('ln_out.', 'head.')
+            w = {key: value for key, value in w.items() if key in shared_keys or key.startswith(prefixes)}
+
         for k in w.keys():
             # w[k] = w[k].float()
             if self.args.fp16:
@@ -164,7 +181,7 @@ class RWKV_RNN(torch.nn.Module):
             if self.gpu:
                 w[k] = w[k].to(self.device)
 
-        if not (self.args.standalone_lmhead and self.chunk_idx == self.chunks - 1):
+        if use_embedding_weights:
             emb_weight = w['emb.weight']
             if self.args.USE_EMBEDDING:
                 emb_weight = F.layer_norm(emb_weight, emb_weight.size()[-1:], weight=w['blocks.0.ln0.weight'].flatten(), bias=w['blocks.0.ln0.bias'].flatten())
@@ -199,6 +216,7 @@ class RWKV_RNN(torch.nn.Module):
                     self.deep_emb.append(nn.Embedding.from_pretrained(weight))
                 self.deep_emb = nn.ModuleList(self.deep_emb)
 
+        if not standalone_head:
             self.blocks = nn.ModuleList([RWKV_Block(w, self.args.n_embd, self.args.head_size, self.args.n_ffn, \
                 layer_id=i,layer_begin=self.layer_begin, rescale_layer=self.args.RESCALE_LAYER, version=self.args.version, \
                 custom_wkv=self.args.wkv_customop, layer_total=self.args.n_layer, \

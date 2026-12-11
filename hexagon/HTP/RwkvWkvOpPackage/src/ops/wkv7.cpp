@@ -409,54 +409,54 @@ GraphStatus wkv7Float16Impl(StateType& out_0,
   else
     seq_length = k.dim(1);
 
-  __fp16 *r_ptr, *w_ptr, *k_ptr, *v_ptr, *a_ptr, *b_ptr, *state_ptr, *out0_ptr;
-
-  static __fp16 __attribute__((aligned(VLEN))) tmp_buf_fp16[64];
+  __fp16 __attribute__((aligned(VLEN))) tmp_buf_fp16[8][64];
 
   for (int batch = 0; batch < batch_size; batch++) {
     long indarr[] = {batch, 0, 0, 0};
-    state_ptr = (__fp16 *)state.element_ptr(4, indarr);
-    out0_ptr = (__fp16 *)out_0.element_ptr(4, indarr);
-    r_ptr = (__fp16 *)r.element_ptr(4, indarr);
-    w_ptr = (__fp16 *)w.element_ptr(4, indarr);
-    k_ptr = (__fp16 *)k.element_ptr(4, indarr);
-    v_ptr = (__fp16 *)v.element_ptr(4, indarr);
-    a_ptr = (__fp16 *)a.element_ptr(4, indarr);
-    b_ptr = (__fp16 *)b.element_ptr(4, indarr);
+    __fp16 *state_base = (__fp16 *)state.element_ptr(4, indarr);
+    __fp16 *out0_base = (__fp16 *)out_0.element_ptr(4, indarr);
+    __fp16 *r_base = (__fp16 *)r.element_ptr(4, indarr);
+    __fp16 *w_base = (__fp16 *)w.element_ptr(4, indarr);
+    __fp16 *k_base = (__fp16 *)k.element_ptr(4, indarr);
+    __fp16 *v_base = (__fp16 *)v.element_ptr(4, indarr);
+    __fp16 *a_base = (__fp16 *)a.element_ptr(4, indarr);
+    __fp16 *b_base = (__fp16 *)b.element_ptr(4, indarr);
 
-    for (int t = 0; t < seq_length; t++) {
-      for (int h = 0; h < num_heads; h++) {
-        HVX_Vector *prev_state_ptr = t > 0 ? (HVX_Vector *)(out0_ptr + h * (seq_length + head_size) * head_size + seq_length * head_size)
-        : (HVX_Vector *)(state_ptr + h * head_size * head_size);
-        HVX_Vector *out_state_ptr = (HVX_Vector *)(out0_ptr + h * (seq_length + head_size) * head_size + seq_length * head_size);
-        __fp16 *out_x_ptr = out0_ptr + h * (seq_length + head_size) * head_size + t * head_size;
+    const int head_stride_t = num_heads * head_size;
 
-        HVX_Vector r_vec = *(HVX_Vector *)r_ptr;
-        HVX_Vector w_vec = *(HVX_Vector *)w_ptr;
-        HVX_Vector k_vec = *(HVX_Vector *)k_ptr;
-        HVX_Vector a_vec = *(HVX_Vector *)a_ptr;
-        HVX_Vector b_vec = *(HVX_Vector *)b_ptr;
-        for (int i = 0; i < head_size; i += 8) {
-          HVX_Vector kv_vec_0 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr++)));
-          HVX_Vector kv_vec_1 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr++)));
-          HVX_Vector kv_vec_2 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr++)));
-          HVX_Vector kv_vec_3 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr++)));
-          HVX_Vector kv_vec_4 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr++)));
-          HVX_Vector kv_vec_5 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr++)));
-          HVX_Vector kv_vec_6 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr++)));
-          HVX_Vector kv_vec_7 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr++)));
-          // Vhf state in
-          HVX_Vector zero = Q6_V_vzero();
-          HVX_Vector state_vec_0 = *((HVX_Vector *)prev_state_ptr++);
-          HVX_Vector state_vec_1 = *((HVX_Vector *)prev_state_ptr++);
-          HVX_Vector state_vec_2 = *((HVX_Vector *)prev_state_ptr++);
-          HVX_Vector state_vec_3 = *((HVX_Vector *)prev_state_ptr++);
-          HVX_Vector state_vec_4 = *((HVX_Vector *)prev_state_ptr++);
-          HVX_Vector state_vec_5 = *((HVX_Vector *)prev_state_ptr++);
-          HVX_Vector state_vec_6 = *((HVX_Vector *)prev_state_ptr++);
-          HVX_Vector state_vec_7 = *((HVX_Vector *)prev_state_ptr++);
+    for (int h = 0; h < num_heads; h++) {
+      HVX_Vector *init_state_head = (HVX_Vector *)(state_base + h * head_size * head_size);
+      __fp16 *out_head_base = out0_base + h * (seq_length + head_size) * head_size;
+      HVX_Vector *out_state_head = (HVX_Vector *)(out_head_base + seq_length * head_size);
 
-          // dot product
+      for (int i = 0; i < head_size; i += 8) {
+        HVX_Vector state_vec_0 = init_state_head[i + 0];
+        HVX_Vector state_vec_1 = init_state_head[i + 1];
+        HVX_Vector state_vec_2 = init_state_head[i + 2];
+        HVX_Vector state_vec_3 = init_state_head[i + 3];
+        HVX_Vector state_vec_4 = init_state_head[i + 4];
+        HVX_Vector state_vec_5 = init_state_head[i + 5];
+        HVX_Vector state_vec_6 = init_state_head[i + 6];
+        HVX_Vector state_vec_7 = init_state_head[i + 7];
+
+        for (int t = 0; t < seq_length; t++) {
+          const int th_off = t * head_stride_t + h * head_size;
+          HVX_Vector r_vec = *(HVX_Vector *)(r_base + th_off);
+          HVX_Vector w_vec = *(HVX_Vector *)(w_base + th_off);
+          HVX_Vector k_vec = *(HVX_Vector *)(k_base + th_off);
+          HVX_Vector a_vec = *(HVX_Vector *)(a_base + th_off);
+          HVX_Vector b_vec = *(HVX_Vector *)(b_base + th_off);
+          __fp16 *v_ptr = v_base + th_off + i;
+
+          HVX_Vector kv_vec_0 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr + 0)));
+          HVX_Vector kv_vec_1 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr + 1)));
+          HVX_Vector kv_vec_2 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr + 2)));
+          HVX_Vector kv_vec_3 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr + 3)));
+          HVX_Vector kv_vec_4 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr + 4)));
+          HVX_Vector kv_vec_5 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr + 5)));
+          HVX_Vector kv_vec_6 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr + 6)));
+          HVX_Vector kv_vec_7 = Q6_Vqf16_vmpy_VhfVhf(k_vec, Q6_Vh_vsplat_R(fp16_to_bits(v_ptr + 7)));
+
           HVX_Vector sa_vec_0 = Q6_Vqf16_vmpy_VhfVhf(state_vec_0, a_vec);
           HVX_Vector sa_vec_1 = Q6_Vqf16_vmpy_VhfVhf(state_vec_1, a_vec);
           HVX_Vector sa_vec_2 = Q6_Vqf16_vmpy_VhfVhf(state_vec_2, a_vec);
@@ -467,119 +467,98 @@ GraphStatus wkv7Float16Impl(StateType& out_0,
           HVX_Vector sa_vec_7 = Q6_Vqf16_vmpy_VhfVhf(state_vec_7, a_vec);
 
           for (int32_t n = 64; n >= 2; n >>= 1) {
-            sa_vec_0 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_0, Q6_V_vlalign_VVR(sa_vec_0, zero, n));
-            sa_vec_1 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_1, Q6_V_vlalign_VVR(sa_vec_1, zero, n));
-            sa_vec_2 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_2, Q6_V_vlalign_VVR(sa_vec_2, zero, n));
-            sa_vec_3 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_3, Q6_V_vlalign_VVR(sa_vec_3, zero, n));
-            sa_vec_4 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_4, Q6_V_vlalign_VVR(sa_vec_4, zero, n));
-            sa_vec_5 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_5, Q6_V_vlalign_VVR(sa_vec_5, zero, n));
-            sa_vec_6 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_6, Q6_V_vlalign_VVR(sa_vec_6, zero, n));
-            sa_vec_7 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_7, Q6_V_vlalign_VVR(sa_vec_7, zero, n));
+            sa_vec_0 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_0, Q6_V_vror_VR(sa_vec_0, n));
+            sa_vec_1 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_1, Q6_V_vror_VR(sa_vec_1, n));
+            sa_vec_2 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_2, Q6_V_vror_VR(sa_vec_2, n));
+            sa_vec_3 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_3, Q6_V_vror_VR(sa_vec_3, n));
+            sa_vec_4 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_4, Q6_V_vror_VR(sa_vec_4, n));
+            sa_vec_5 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_5, Q6_V_vror_VR(sa_vec_5, n));
+            sa_vec_6 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_6, Q6_V_vror_VR(sa_vec_6, n));
+            sa_vec_7 = Q6_Vqf16_vadd_Vqf16Vqf16(sa_vec_7, Q6_V_vror_VR(sa_vec_7, n));
           }
 
-          // Vhf sa
-          *(HVX_Vector *)tmp_buf_fp16 = Q6_Vhf_equals_Vqf16(sa_vec_0);
-          sa_vec_0 = Q6_Vh_vsplat_R(fp16_to_bits(&tmp_buf_fp16[63]));
-          *(HVX_Vector *)tmp_buf_fp16 = Q6_Vhf_equals_Vqf16(sa_vec_1);
-          sa_vec_1 = Q6_Vh_vsplat_R(fp16_to_bits(&tmp_buf_fp16[63]));
-          *(HVX_Vector *)tmp_buf_fp16 = Q6_Vhf_equals_Vqf16(sa_vec_2);
-          sa_vec_2 = Q6_Vh_vsplat_R(fp16_to_bits(&tmp_buf_fp16[63]));
-          *(HVX_Vector *)tmp_buf_fp16 = Q6_Vhf_equals_Vqf16(sa_vec_3);
-          sa_vec_3 = Q6_Vh_vsplat_R(fp16_to_bits(&tmp_buf_fp16[63]));
-          *(HVX_Vector *)tmp_buf_fp16 = Q6_Vhf_equals_Vqf16(sa_vec_4);
-          sa_vec_4 = Q6_Vh_vsplat_R(fp16_to_bits(&tmp_buf_fp16[63]));
-          *(HVX_Vector *)tmp_buf_fp16 = Q6_Vhf_equals_Vqf16(sa_vec_5);
-          sa_vec_5 = Q6_Vh_vsplat_R(fp16_to_bits(&tmp_buf_fp16[63]));
-          *(HVX_Vector *)tmp_buf_fp16 = Q6_Vhf_equals_Vqf16(sa_vec_6);
-          sa_vec_6 = Q6_Vh_vsplat_R(fp16_to_bits(&tmp_buf_fp16[63]));
-          *(HVX_Vector *)tmp_buf_fp16 = Q6_Vhf_equals_Vqf16(sa_vec_7);
-          sa_vec_7 = Q6_Vh_vsplat_R(fp16_to_bits(&tmp_buf_fp16[63]));
+          sa_vec_0 = Q6_Vhf_equals_Vqf16(sa_vec_0);
+          sa_vec_1 = Q6_Vhf_equals_Vqf16(sa_vec_1);
+          sa_vec_2 = Q6_Vhf_equals_Vqf16(sa_vec_2);
+          sa_vec_3 = Q6_Vhf_equals_Vqf16(sa_vec_3);
+          sa_vec_4 = Q6_Vhf_equals_Vqf16(sa_vec_4);
+          sa_vec_5 = Q6_Vhf_equals_Vqf16(sa_vec_5);
+          sa_vec_6 = Q6_Vhf_equals_Vqf16(sa_vec_6);
+          sa_vec_7 = Q6_Vhf_equals_Vqf16(sa_vec_7);
 
-          state_vec_0 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_0, w_vec), kv_vec_0);
-          state_vec_0 = Q6_Vqf16_vadd_Vqf16Vqf16(state_vec_0, Q6_Vqf16_vmpy_VhfVhf(sa_vec_0, b_vec));
+          HVX_Vector s_qf_0 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_0, w_vec), kv_vec_0);
+          s_qf_0 = Q6_Vqf16_vadd_Vqf16Vqf16(s_qf_0, Q6_Vqf16_vmpy_VhfVhf(sa_vec_0, b_vec));
+          HVX_Vector s_qf_1 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_1, w_vec), kv_vec_1);
+          s_qf_1 = Q6_Vqf16_vadd_Vqf16Vqf16(s_qf_1, Q6_Vqf16_vmpy_VhfVhf(sa_vec_1, b_vec));
+          HVX_Vector s_qf_2 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_2, w_vec), kv_vec_2);
+          s_qf_2 = Q6_Vqf16_vadd_Vqf16Vqf16(s_qf_2, Q6_Vqf16_vmpy_VhfVhf(sa_vec_2, b_vec));
+          HVX_Vector s_qf_3 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_3, w_vec), kv_vec_3);
+          s_qf_3 = Q6_Vqf16_vadd_Vqf16Vqf16(s_qf_3, Q6_Vqf16_vmpy_VhfVhf(sa_vec_3, b_vec));
+          HVX_Vector s_qf_4 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_4, w_vec), kv_vec_4);
+          s_qf_4 = Q6_Vqf16_vadd_Vqf16Vqf16(s_qf_4, Q6_Vqf16_vmpy_VhfVhf(sa_vec_4, b_vec));
+          HVX_Vector s_qf_5 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_5, w_vec), kv_vec_5);
+          s_qf_5 = Q6_Vqf16_vadd_Vqf16Vqf16(s_qf_5, Q6_Vqf16_vmpy_VhfVhf(sa_vec_5, b_vec));
+          HVX_Vector s_qf_6 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_6, w_vec), kv_vec_6);
+          s_qf_6 = Q6_Vqf16_vadd_Vqf16Vqf16(s_qf_6, Q6_Vqf16_vmpy_VhfVhf(sa_vec_6, b_vec));
+          HVX_Vector s_qf_7 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_7, w_vec), kv_vec_7);
+          s_qf_7 = Q6_Vqf16_vadd_Vqf16Vqf16(s_qf_7, Q6_Vqf16_vmpy_VhfVhf(sa_vec_7, b_vec));
 
-          state_vec_1 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_1, w_vec), kv_vec_1);
-          state_vec_1 = Q6_Vqf16_vadd_Vqf16Vqf16(state_vec_1, Q6_Vqf16_vmpy_VhfVhf(sa_vec_1, b_vec));
+          HVX_Vector output_vec_0 = Q6_Vqf16_vmpy_Vqf16Vhf(s_qf_0, r_vec);
+          HVX_Vector output_vec_1 = Q6_Vqf16_vmpy_Vqf16Vhf(s_qf_1, r_vec);
+          HVX_Vector output_vec_2 = Q6_Vqf16_vmpy_Vqf16Vhf(s_qf_2, r_vec);
+          HVX_Vector output_vec_3 = Q6_Vqf16_vmpy_Vqf16Vhf(s_qf_3, r_vec);
+          HVX_Vector output_vec_4 = Q6_Vqf16_vmpy_Vqf16Vhf(s_qf_4, r_vec);
+          HVX_Vector output_vec_5 = Q6_Vqf16_vmpy_Vqf16Vhf(s_qf_5, r_vec);
+          HVX_Vector output_vec_6 = Q6_Vqf16_vmpy_Vqf16Vhf(s_qf_6, r_vec);
+          HVX_Vector output_vec_7 = Q6_Vqf16_vmpy_Vqf16Vhf(s_qf_7, r_vec);
 
-          state_vec_2 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_2, w_vec), kv_vec_2);
-          state_vec_2 = Q6_Vqf16_vadd_Vqf16Vqf16(state_vec_2, Q6_Vqf16_vmpy_VhfVhf(sa_vec_2, b_vec));
+          state_vec_0 = Q6_Vhf_equals_Vqf16(s_qf_0);
+          state_vec_1 = Q6_Vhf_equals_Vqf16(s_qf_1);
+          state_vec_2 = Q6_Vhf_equals_Vqf16(s_qf_2);
+          state_vec_3 = Q6_Vhf_equals_Vqf16(s_qf_3);
+          state_vec_4 = Q6_Vhf_equals_Vqf16(s_qf_4);
+          state_vec_5 = Q6_Vhf_equals_Vqf16(s_qf_5);
+          state_vec_6 = Q6_Vhf_equals_Vqf16(s_qf_6);
+          state_vec_7 = Q6_Vhf_equals_Vqf16(s_qf_7);
 
-          state_vec_3 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_3, w_vec), kv_vec_3);
-          state_vec_3 = Q6_Vqf16_vadd_Vqf16Vqf16(state_vec_3, Q6_Vqf16_vmpy_VhfVhf(sa_vec_3, b_vec));
-
-          state_vec_4 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_4, w_vec), kv_vec_4);
-          state_vec_4 = Q6_Vqf16_vadd_Vqf16Vqf16(state_vec_4, Q6_Vqf16_vmpy_VhfVhf(sa_vec_4, b_vec));
-
-          state_vec_5 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_5, w_vec), kv_vec_5);
-          state_vec_5 = Q6_Vqf16_vadd_Vqf16Vqf16(state_vec_5, Q6_Vqf16_vmpy_VhfVhf(sa_vec_5, b_vec));
-
-          state_vec_6 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_6, w_vec), kv_vec_6);
-          state_vec_6 = Q6_Vqf16_vadd_Vqf16Vqf16(state_vec_6, Q6_Vqf16_vmpy_VhfVhf(sa_vec_6, b_vec));
-
-          state_vec_7 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(state_vec_7, w_vec), kv_vec_7);
-          state_vec_7 = Q6_Vqf16_vadd_Vqf16Vqf16(state_vec_7, Q6_Vqf16_vmpy_VhfVhf(sa_vec_7, b_vec));
-
-          // r @ state
-          HVX_Vector output_vec_0 = Q6_Vqf16_vmpy_Vqf16Vhf(state_vec_0, r_vec);
-          HVX_Vector output_vec_1 = Q6_Vqf16_vmpy_Vqf16Vhf(state_vec_1, r_vec);
-          HVX_Vector output_vec_2 = Q6_Vqf16_vmpy_Vqf16Vhf(state_vec_2, r_vec);
-          HVX_Vector output_vec_3 = Q6_Vqf16_vmpy_Vqf16Vhf(state_vec_3, r_vec);
-          HVX_Vector output_vec_4 = Q6_Vqf16_vmpy_Vqf16Vhf(state_vec_4, r_vec);
-          HVX_Vector output_vec_5 = Q6_Vqf16_vmpy_Vqf16Vhf(state_vec_5, r_vec);
-          HVX_Vector output_vec_6 = Q6_Vqf16_vmpy_Vqf16Vhf(state_vec_6, r_vec);
-          HVX_Vector output_vec_7 = Q6_Vqf16_vmpy_Vqf16Vhf(state_vec_7, r_vec);
-
-          zero = Q6_V_vzero();
           for (int32_t n = 64; n >= 2; n >>= 1) {
-            output_vec_0 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_0, Q6_V_vlalign_VVR(output_vec_0, zero, n));
-            output_vec_1 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_1, Q6_V_vlalign_VVR(output_vec_1, zero, n));
-            output_vec_2 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_2, Q6_V_vlalign_VVR(output_vec_2, zero, n));
-            output_vec_3 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_3, Q6_V_vlalign_VVR(output_vec_3, zero, n));
-            output_vec_4 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_4, Q6_V_vlalign_VVR(output_vec_4, zero, n));
-            output_vec_5 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_5, Q6_V_vlalign_VVR(output_vec_5, zero, n));
-            output_vec_6 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_6, Q6_V_vlalign_VVR(output_vec_6, zero, n));
-            output_vec_7 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_7, Q6_V_vlalign_VVR(output_vec_7, zero, n));
+            output_vec_0 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_0, Q6_V_vror_VR(output_vec_0, n));
+            output_vec_1 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_1, Q6_V_vror_VR(output_vec_1, n));
+            output_vec_2 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_2, Q6_V_vror_VR(output_vec_2, n));
+            output_vec_3 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_3, Q6_V_vror_VR(output_vec_3, n));
+            output_vec_4 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_4, Q6_V_vror_VR(output_vec_4, n));
+            output_vec_5 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_5, Q6_V_vror_VR(output_vec_5, n));
+            output_vec_6 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_6, Q6_V_vror_VR(output_vec_6, n));
+            output_vec_7 = Q6_Vqf16_vadd_Vqf16Vqf16(output_vec_7, Q6_V_vror_VR(output_vec_7, n));
           }
-          output_vec_0 = Q6_Vhf_equals_Vqf16(output_vec_0);
-          output_vec_1 = Q6_Vhf_equals_Vqf16(output_vec_1);
-          output_vec_2 = Q6_Vhf_equals_Vqf16(output_vec_2);
-          output_vec_3 = Q6_Vhf_equals_Vqf16(output_vec_3);
-          output_vec_4 = Q6_Vhf_equals_Vqf16(output_vec_4);
-          output_vec_5 = Q6_Vhf_equals_Vqf16(output_vec_5);
-          output_vec_6 = Q6_Vhf_equals_Vqf16(output_vec_6);
-          output_vec_7 = Q6_Vhf_equals_Vqf16(output_vec_7);
 
-          *out_state_ptr++ = Q6_Vhf_equals_Vqf16(state_vec_0);
-          *out_state_ptr++ = Q6_Vhf_equals_Vqf16(state_vec_1);
-          *out_state_ptr++ = Q6_Vhf_equals_Vqf16(state_vec_2);
-          *out_state_ptr++ = Q6_Vhf_equals_Vqf16(state_vec_3);
-          *out_state_ptr++ = Q6_Vhf_equals_Vqf16(state_vec_4);
-          *out_state_ptr++ = Q6_Vhf_equals_Vqf16(state_vec_5);
-          *out_state_ptr++ = Q6_Vhf_equals_Vqf16(state_vec_6);
-          *out_state_ptr++ = Q6_Vhf_equals_Vqf16(state_vec_7);
-
-          *(HVX_Vector *)tmp_buf_fp16 = output_vec_0;
-          *out_x_ptr++ = tmp_buf_fp16[63];
-          *(HVX_Vector *)tmp_buf_fp16 = output_vec_1;
-          *out_x_ptr++ = tmp_buf_fp16[63];
-          *(HVX_Vector *)tmp_buf_fp16 = output_vec_2;
-          *out_x_ptr++ = tmp_buf_fp16[63];
-          *(HVX_Vector *)tmp_buf_fp16 = output_vec_3;
-          *out_x_ptr++ = tmp_buf_fp16[63];
-          *(HVX_Vector *)tmp_buf_fp16 = output_vec_4;
-          *out_x_ptr++ = tmp_buf_fp16[63];
-          *(HVX_Vector *)tmp_buf_fp16 = output_vec_5;
-          *out_x_ptr++ = tmp_buf_fp16[63];
-          *(HVX_Vector *)tmp_buf_fp16 = output_vec_6;
-          *out_x_ptr++ = tmp_buf_fp16[63];
-          *(HVX_Vector *)tmp_buf_fp16 = output_vec_7;
-          *out_x_ptr++ = tmp_buf_fp16[63];
+          *(HVX_Vector *)tmp_buf_fp16[0] = Q6_Vhf_equals_Vqf16(output_vec_0);
+          *(HVX_Vector *)tmp_buf_fp16[1] = Q6_Vhf_equals_Vqf16(output_vec_1);
+          *(HVX_Vector *)tmp_buf_fp16[2] = Q6_Vhf_equals_Vqf16(output_vec_2);
+          *(HVX_Vector *)tmp_buf_fp16[3] = Q6_Vhf_equals_Vqf16(output_vec_3);
+          *(HVX_Vector *)tmp_buf_fp16[4] = Q6_Vhf_equals_Vqf16(output_vec_4);
+          *(HVX_Vector *)tmp_buf_fp16[5] = Q6_Vhf_equals_Vqf16(output_vec_5);
+          *(HVX_Vector *)tmp_buf_fp16[6] = Q6_Vhf_equals_Vqf16(output_vec_6);
+          *(HVX_Vector *)tmp_buf_fp16[7] = Q6_Vhf_equals_Vqf16(output_vec_7);
+          __fp16 *out_x_ptr = out_head_base + t * head_size + i;
+          out_x_ptr[0] = tmp_buf_fp16[0][0];
+          out_x_ptr[1] = tmp_buf_fp16[1][0];
+          out_x_ptr[2] = tmp_buf_fp16[2][0];
+          out_x_ptr[3] = tmp_buf_fp16[3][0];
+          out_x_ptr[4] = tmp_buf_fp16[4][0];
+          out_x_ptr[5] = tmp_buf_fp16[5][0];
+          out_x_ptr[6] = tmp_buf_fp16[6][0];
+          out_x_ptr[7] = tmp_buf_fp16[7][0];
         }
-        r_ptr += head_size;
-        w_ptr += head_size;
-        k_ptr += head_size;
-        a_ptr += head_size;
-        b_ptr += head_size;
+
+        out_state_head[i + 0] = state_vec_0;
+        out_state_head[i + 1] = state_vec_1;
+        out_state_head[i + 2] = state_vec_2;
+        out_state_head[i + 3] = state_vec_3;
+        out_state_head[i + 4] = state_vec_4;
+        out_state_head[i + 5] = state_vec_5;
+        out_state_head[i + 6] = state_vec_6;
+        out_state_head[i + 7] = state_vec_7;
       }
     }
   }
